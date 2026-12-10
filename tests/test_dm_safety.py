@@ -1,56 +1,71 @@
-"""@author Pjh
-覆盖 DM 凭据权限、标量校验、显式 JVM 启动、非 SYSDBA 账号兼容及表元数据组装的最小单元测试。
-"""
-
 from __future__ import annotations
 
-import json
 import os
 import stat
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from local_db_mcp.adapters import dm as dm_adapter
-from local_db_mcp.config import load_targets
-from local_db_mcp.dm_init import _write_pending_password
+from local_db_mcp.dm_init import _write_pending_password, load_init_target
+from local_db_mcp.models import DbError, TableRef, Target
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-class DmSafetyAndMetadataTest(unittest.TestCase):
+@contextmanager
+def _outside_temp_dir():
+    sys_tmp = Path(tempfile.gettempdir()).resolve()
+    base = None if not sys_tmp.is_relative_to(_REPO_ROOT) else Path("/tmp")
+    with tempfile.TemporaryDirectory(dir=base) as temp_dir:
+        yield Path(temp_dir)
+
+
+class DmAdapterAndInitTest(unittest.TestCase):
     def test_password_file_must_be_private(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = Path(temp_dir) / "dm.password"
+        with _outside_temp_dir() as root:
+            path = root / "dm.password"
             path.write_text("test-secret", encoding="utf-8")
-            config = dm_adapter.Config(
-                host="127.0.0.1",
-                port=25236,
-                password_file=path,
-                jdbc_jar=Path(temp_dir) / "DmJdbcDriver8.jar",
-                java_home=Path(temp_dir),
+            target = Target(
+                name="dm", engine="dm", host="127.0.0.1", port=5236,
+                user="SYSDBA", password_file=path,
             )
             os.chmod(path, 0o644)
             with self.assertRaises(PermissionError):
-                config.read_password()
+                target.read_password()
             os.chmod(path, 0o600)
-            self.assertEqual("test-secret", config.read_password())
+            self.assertEqual("test-secret", target.read_password())
 
     def test_complex_values_are_rejected(self) -> None:
         with self.assertRaises(ValueError):
             dm_adapter._validate_scalar(["not", "scalar"])
 
-    def test_pending_password_file_is_private(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as temp_dir:
-            pending = _write_pending_password(Path(temp_dir) / "dm.password", "test-secret")
+    def test_pending_password_file_is_private_and_outside_repo(self) -> None:
+        with _outside_temp_dir() as root:
+            pending = _write_pending_password(root / "dm.password", "test-secret")
             self.assertEqual(0o600, stat.S_IMODE(pending.stat().st_mode))
-        with self.assertRaises(ValueError):
-            _write_pending_password(Path(__file__).resolve().parent / "dm.password", "test-secret")
+        with self.assertRaises(DbError) as ctx:
+            _write_pending_password(_REPO_ROOT / "dm.password", "test-secret")
+        self.assertEqual("invalid_config", ctx.exception.code)
+
+    def test_find_jvm_library_supports_cross_platform_layouts(self) -> None:
+        for rel in ("lib/libjli.dylib", "lib/server/libjvm.so", "bin/server/jvm.dll"):
+            with _outside_temp_dir() as java_home:
+                lib = java_home / rel
+                lib.parent.mkdir(parents=True)
+                lib.touch()
+                self.assertEqual(lib, dm_adapter._find_jvm_library(java_home))
+
+        with _outside_temp_dir() as empty_home:
+            with self.assertRaises(FileNotFoundError):
+                dm_adapter._find_jvm_library(empty_home)
 
     def test_jvm_uses_explicit_java_library(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
+        with _outside_temp_dir() as root:
             java_home = root / "jdk-17"
-            jvm = java_home / "lib/libjli.dylib"
+            jvm = java_home / "lib/server/libjvm.so"
             jar = root / "DmJdbcDriver8.jar"
             jvm.parent.mkdir(parents=True)
             jvm.touch()
@@ -62,43 +77,38 @@ class DmSafetyAndMetadataTest(unittest.TestCase):
                 dm_adapter._ensure_jvm(jar, java_home)
             start_jvm.assert_called_once_with(str(jvm), classpath=[str(jar)], convertStrings=True)
 
-    def test_load_targets_allows_non_sysdba_dm_user(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as temp_dir:
-            root = Path(temp_dir)
-            pwd = root / "dm_ro.password"
-            pwd.write_text("secret", encoding="utf-8")
-            os.chmod(pwd, 0o600)
-            cfg = root / "connections.json"
-            cfg.write_text(json.dumps({
-                "version": 1,
-                "connections": {
-                    "dm-ro": {
-                        "engine": "dm",
-                        "host": "127.0.0.1",
-                        "port": 25236,
-                        "user": "APP_READER",
-                        "password_file": str(pwd),
-                    }
-                },
-            }), encoding="utf-8")
-            targets = load_targets(cfg, "dm")
-            self.assertEqual("APP_READER", targets["dm-ro"].user)
+    def test_load_init_target_reads_env_and_java_home(self) -> None:
+        with _outside_temp_dir() as root:
+            pwd = root / "custom.password"
+            env = {
+                "DM8_HOST": "10.0.0.2",
+                "DM8_PORT": "15236",
+                "DM8_USER": "APP_READER",
+                "DM8_PASSWORD_FILE": str(pwd),
+                "JAVA_HOME": str(root / "jdk17"),
+            }
+            with patch.dict(os.environ, env, clear=False):
+                target = load_init_target()
+            self.assertEqual("10.0.0.2", target.host)
+            self.assertEqual(15236, target.port)
+            self.assertEqual("APP_READER", target.user)
+            self.assertEqual(pwd.resolve(), target.password_file)
+            self.assertEqual(str(root / "jdk17"), target.options["java_home"])
 
     def test_open_session_passes_custom_dm_user(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as temp_dir:
-            root = Path(temp_dir)
+        with _outside_temp_dir() as root:
             pwd = root / "dm_ro.password"
             pwd.write_text("secret-value", encoding="utf-8")
             os.chmod(pwd, 0o600)
-            target = dm_adapter.Config(
+            target = Target(
+                name="dm-ro",
+                engine="dm",
                 host="127.0.0.1",
-                port=25236,
+                port=5236,
                 user="APP_READER",
                 password_file=pwd,
-                jdbc_jar=root / "DmJdbcDriver8.jar",
-                java_home=root,
-            ).to_target()
-
+                options={"jdbc_jar": str(root / "DmJdbcDriver8.jar"), "java_home": str(root)},
+            )
             fake_conn = MagicMock()
             fake_manager = MagicMock()
             fake_manager.getConnection.return_value = fake_conn
@@ -124,7 +134,7 @@ class DmSafetyAndMetadataTest(unittest.TestCase):
                 finally:
                     session.close()
 
-    def test_dm_info_falls_back_when_v_database_denied(self) -> None:
+    def test_dm_metadata_contract_and_info_fallback(self) -> None:
         session = dm_adapter.DmSession(MagicMock(), timeout=5)
         fallback_result = {
             "columns": ["DATABASE_NAME", "USER_NAME", "SCHEMA_NAME"],
@@ -138,9 +148,29 @@ class DmSafetyAndMetadataTest(unittest.TestCase):
             side_effect=[RuntimeError("no privilege on SYS.V$DATABASE"), fallback_result],
         ) as mock_query:
             res = session.metadata("info")
+        self.assertEqual("schema", res["namespace_kind"])
         self.assertEqual([[None, "APP_READER", "APP_READER"]], res["rows"])
         self.assertEqual(2, mock_query.call_count)
         self.assertIn("FROM DUAL", mock_query.call_args_list[1][0][0])
+
+        with self.assertRaises(DbError) as ctx_kind:
+            session.metadata("unknown")
+        self.assertEqual("invalid_metadata_kind", ctx_kind.exception.code)
+
+        with self.assertRaises(DbError) as ctx_table:
+            session.metadata("columns", schema="SYSDBA")
+        self.assertEqual("table_required", ctx_table.exception.code)
+
+    def test_dm_ensure_atomic_uses_unified_error_code(self) -> None:
+        session = dm_adapter.DmSession(MagicMock(), timeout=5)
+        with patch.object(
+            session,
+            "query",
+            return_value={"columns": [], "rows": [["VIEW", 0, "Y"]], "row_count": 1, "truncated": False},
+        ):
+            with self.assertRaises(DbError) as ctx:
+                session.ensure_atomic((TableRef("MY_VIEW", "SYSDBA"),))
+        self.assertEqual("atomic_unsupported", ctx.exception.code)
 
     def test_dm_columns_metadata_includes_comments_constraints_indexes(self) -> None:
         session = dm_adapter.DmSession(MagicMock(), timeout=5)
@@ -160,18 +190,13 @@ class DmSafetyAndMetadataTest(unittest.TestCase):
         tab_comment_res = {"columns": ["COMMENTS"], "rows": [["测试表注释"]], "row_count": 1, "truncated": False}
         cons_res = {
             "columns": ["CONSTRAINT_NAME", "CONSTRAINT_TYPE", "COLUMN_NAME"],
-            "rows": [
-                ["PK_DEMO", "P", "ID"],
-                ["UQ_DEMO_CODE", "U", "CODE"],
-            ],
+            "rows": [["PK_DEMO", "P", "ID"], ["UQ_DEMO_CODE", "U", "CODE"]],
             "row_count": 2,
             "truncated": False,
         }
         idx_res = {
             "columns": ["INDEX_NAME", "UNIQUENESS", "COLUMN_NAME"],
-            "rows": [
-                ["IDX_DEMO_CODE", "UNIQUE", "CODE"],
-            ],
+            "rows": [["IDX_DEMO_CODE", "UNIQUE", "CODE"]],
             "row_count": 1,
             "truncated": False,
         }
@@ -181,6 +206,7 @@ class DmSafetyAndMetadataTest(unittest.TestCase):
             side_effect=[cols_res, tab_comment_res, cons_res, idx_res],
         ):
             res = session.metadata("columns", schema="SYSDBA", table="DEMO")
+        self.assertEqual("schema", res["namespace_kind"])
         self.assertEqual("测试表注释", res["table_comment"])
         self.assertEqual(
             [

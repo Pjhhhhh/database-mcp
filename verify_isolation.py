@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""@author Pjh
-以真实 stdio MCP 验证慢查询期间协议响应、取消与超时后的连接释放及四入口进程隔离。
-只提交只读 SQL；数据库探测只记录本测试随机标记对应的会话编号与计数。
-"""
+"""以真实 stdio MCP 验证慢查询期间协议响应、取消与超时后的连接释放及四入口进程隔离。"""
 
 from __future__ import annotations
 
@@ -21,29 +18,21 @@ from typing import Any
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 
-from local_db_mcp.config import DEFAULT_CONFIG, load_targets
+from local_db_mcp.config import DEFAULT_CONFIG, ENGINES, load_targets
 from local_db_mcp.models import Target
 
 ROOT = Path(__file__).resolve().parent
-CONNECTIONS = {"dm": "dm8-local", "mysql": "mysql-local",
-               "opengauss": "opengauss-local", "postgresql": "postgresql-local"}
 RESPONSE_DEADLINE = 10
 RELEASE_DEADLINE = 12
 
 
 class _ObservedSend:
-    """@author Pjh
-    记录实际送入 stdio transport 的方法与编号，用真实 tools/call ID 发送取消通知。
-    """
-
     def __init__(self, stream: Any, trace: dict[str, Any]):
-        """@author Pjh 保留底层流及本测试请求的编号，不记录无关 SQL。"""
         self._stream = stream
         self._trace = trace
         self.request_ids: dict[str, int | str] = {}
 
     async def send(self, message: Any) -> None:
-        """@author Pjh 仅在底层流接受消息后记录通知或请求，避免把本地取消视为已发送。"""
         await self._stream.send(message)
         root = message.message.root
         if isinstance(root, types.JSONRPCRequest):
@@ -64,23 +53,18 @@ class _ObservedSend:
             self._trace["protocol_sent"].append(event)
 
     async def __aenter__(self) -> "_ObservedSend":
-        """@author Pjh 由 SDK 在自身 receive loop 中拥有底层发送流的上下文。"""
         await self._stream.__aenter__()
         return self
 
     async def __aexit__(self, *args: Any) -> Any:
-        """@author Pjh 随 SDK 退出释放底层发送流。"""
         return await self._stream.__aexit__(*args)
 
     def __getattr__(self, name: str) -> Any:
-        """@author Pjh 保留 SDK 对原始发送流的其它既有操作。"""
         return getattr(self._stream, name)
 
 
 @dataclass
 class _Entry:
-    """@author Pjh 一个独立任务拥有一个 stdio 进程上下文，允许任意入口单独退出。"""
-
     engine: str
     trace: dict[str, Any]
     ready: asyncio.Future = field(default_factory=lambda: asyncio.get_running_loop().create_future())
@@ -91,25 +75,26 @@ class _Entry:
 
 
 def _check(trace: dict[str, Any], name: str, condition: bool) -> None:
-    """@author Pjh 保存可重复核验的布尔断言，失败立即进入本轮清理。"""
     trace["checks"].append({"name": name, "passed": bool(condition)})
     if not condition:
         raise AssertionError(name)
 
 
 async def _serve(entry: _Entry, args: argparse.Namespace) -> None:
-    """@author Pjh
-    在同一个拥有者任务中进入及退出 SDK 上下文，避免跨入口退出 AnyIO cancel scope。
-    """
-    base = ROOT
     params = StdioServerParameters(
-        command=str(base / ".venv/bin/python"),
-        args=[str(base / "server.py"), "--engine", entry.engine, "--config", str(args.config)],
-        cwd=str(base),
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
-             "TMPDIR": str(args.tmp), "TMP": str(args.tmp), "TEMP": str(args.tmp)},
+        command=sys.executable,
+        args=[str(ROOT / "server.py"), "--engine", entry.engine, "--config", str(args.config)],
+        cwd=str(ROOT),
+        env={
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "TMPDIR": str(args.tmp),
+            "TMP": str(args.tmp),
+            "TEMP": str(args.tmp),
+        },
     )
     try:
+        # AnyIO cancel scope 要求在同一任务内进入并退出 SDK stdio_client 上下文。
         with (args.out / f"{entry.engine}-stderr.log").open("w", encoding="utf-8") as log:
             async with stdio_client(params, errlog=log) as (read, write):
                 entry.writer = _ObservedSend(write, entry.trace)
@@ -126,10 +111,10 @@ async def _serve(entry: _Entry, args: argparse.Namespace) -> None:
 
 
 async def _call(entry: _Entry, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-    """@author Pjh 通过 SDK 等待真实工具响应，响应期限只作为活性断言而非性能测量。"""
     assert entry.session is not None
     result = await asyncio.wait_for(
-        entry.session.call_tool(name, arguments or {}), timeout=RESPONSE_DEADLINE,
+        entry.session.call_tool(name, arguments or {}),
+        timeout=RESPONSE_DEADLINE,
     )
     payload = result.structuredContent
     if not isinstance(payload, dict):
@@ -140,18 +125,27 @@ async def _call(entry: _Entry, name: str, arguments: dict[str, Any] | None = Non
     return payload
 
 
-def _probe(target: Target, *, marker: str | None = None,
-           connection_ids: tuple[int, ...] = (), config: Path = DEFAULT_CONFIG,
-           _in_dm_process: bool = False) -> list[int]:
-    """@author Pjh
-    用独立只读连接查询本测试会话；绑定随机标记或已捕获编号，不读取或输出其它 SQL。
-    """
+def _probe(
+    target: Target,
+    *,
+    marker: str | None = None,
+    connection_ids: tuple[int, ...] = (),
+    config: Path = DEFAULT_CONFIG,
+    _in_dm_process: bool = False,
+) -> list[int]:
     if target.engine == "dm" and not _in_dm_process:
         result = subprocess.run(
-            [str(ROOT / ".venv/bin/python"), str(Path(__file__).resolve()), "--dm-probe"],
-            input=json.dumps({"config": str(config), "marker": marker,
-                              "connection_ids": list(connection_ids)}),
-            text=True, capture_output=True, timeout=10, cwd=str(ROOT),
+            [sys.executable, str(Path(__file__).resolve()), "--dm-probe"],
+            input=json.dumps({
+                "config": str(config),
+                "target": target.name,
+                "marker": marker,
+                "connection_ids": list(connection_ids),
+            }),
+            text=True,
+            capture_output=True,
+            timeout=10,
+            cwd=str(ROOT),
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )
         if result.returncode:
@@ -180,7 +174,7 @@ def _probe(target: Target, *, marker: str | None = None,
                 "COMMAND = 'Query'" if mysql else "state = 'active'"
             )
             condition = f"{sql_column} LIKE {placeholder} AND {active}"
-            params = (f"%{marker}%",)
+            params: tuple[Any, ...] = (f"%{marker}%",)
         elif connection_ids:
             condition = f"{column} IN ({', '.join([placeholder] * len(connection_ids))})"
             params = connection_ids
@@ -200,14 +194,18 @@ def _probe(target: Target, *, marker: str | None = None,
             session.close()
 
 
-async def _wait_probe(target: Target, *, marker: str | None = None,
-                      connection_ids: tuple[int, ...] = (),
-                      config: Path = DEFAULT_CONFIG) -> list[int]:
-    """@author Pjh 等待本测试会话出现或释放，期限用于防止验证无限挂起。"""
+async def _wait_probe(
+    target: Target,
+    *,
+    marker: str | None = None,
+    connection_ids: tuple[int, ...] = (),
+    config: Path = DEFAULT_CONFIG,
+) -> list[int]:
     async def poll() -> list[int]:
         while True:
-            ids = await asyncio.to_thread(_probe, target, marker=marker,
-                                          connection_ids=connection_ids, config=config)
+            ids = await asyncio.to_thread(
+                _probe, target, marker=marker, connection_ids=connection_ids, config=config,
+            )
             if (marker is not None and ids) or (marker is None and not ids):
                 return ids
             await asyncio.sleep(0.1)
@@ -216,19 +214,24 @@ async def _wait_probe(target: Target, *, marker: str | None = None,
 
 
 async def _notify_cancel(entry: _Entry, request_id: int | str) -> None:
-    """@author Pjh
-    使用 SDK 支持的通知明确取消真实请求；当前 SDK 的本地任务取消不会代发此通知。
-    """
     assert entry.session is not None
-    await asyncio.wait_for(entry.session.send_notification(types.ClientNotification(
-        types.CancelledNotification(params=types.CancelledNotificationParams(
-            requestId=request_id, reason="verify_isolation 的专用慢查询取消",
-        )),
-    )), timeout=RESPONSE_DEADLINE)
+    # 当前 MCP SDK 的本地任务取消不会代发 notifications/cancelled，需显式发送。
+    await asyncio.wait_for(
+        entry.session.send_notification(
+            types.ClientNotification(
+                types.CancelledNotification(
+                    params=types.CancelledNotificationParams(
+                        requestId=request_id,
+                        reason="verify_isolation 的专用慢查询取消",
+                    )
+                )
+            )
+        ),
+        timeout=RESPONSE_DEADLINE,
+    )
 
 
 def _slow_sql(engine: str, marker: str) -> str:
-    """@author Pjh 用无持久化副作用的查询提供足够长的取消和超时观察窗口。"""
     if engine == "dm":
         return (
             f"SELECT SUM(SIN(A.N + B.N)) AS TOTAL, '{marker}' AS isolation_tag "
@@ -241,16 +244,15 @@ def _slow_sql(engine: str, marker: str) -> str:
 
 
 async def _verify_cancel(entry: _Entry, target: Target, config: Path) -> None:
-    """@author Pjh
-    先从数据库观察慢请求，再验证同入口响应与真实取消，最后核验其连接编号彻底消失。
-    """
     assert entry.session is not None and entry.writer is not None
     marker = "mcp_iso_" + uuid.uuid4().hex
     entry.trace["markers"].append(marker)
     sql = _slow_sql(entry.engine, marker)
-    slow = asyncio.create_task(entry.session.call_tool(
-        "db_query", {"sql": sql, "timeout_seconds": 60, "limit": 1},
-    ))
+    slow = asyncio.create_task(
+        entry.session.call_tool(
+            "db_query", {"connection": target.name, "sql": sql, "timeout_seconds": 60, "limit": 1},
+        )
+    )
     request_id: int | str | None = None
     notification_sent = False
     try:
@@ -259,7 +261,7 @@ async def _verify_cancel(entry: _Entry, target: Target, config: Path) -> None:
         _check(entry.trace, "exactly one tagged database query is active", len(ids) == 1)
         _check(entry.trace, "slow call remains pending", not slow.done())
         request_id = entry.writer.request_ids[marker]
-        info = await _call(entry, "db_info")
+        info = await _call(entry, "db_info", {"connection": target.name})
         _check(entry.trace, "same engine remains responsive", info.get("engine") == entry.engine)
         _check(entry.trace, "db_info responded while slow call was pending", not slow.done())
         still_active = await asyncio.to_thread(_probe, target, marker=marker, config=config)
@@ -274,16 +276,20 @@ async def _verify_cancel(entry: _Entry, target: Target, config: Path) -> None:
         _check(entry.trace, "local call_tool task was cancelled", cancelled)
         await _notify_cancel(entry, request_id)
         notification_sent = True
-        _check(entry.trace, "matching cancellation notification reached transport", any(
-            event.get("method") == "notifications/cancelled" and event.get("request_id") == request_id
-            for event in entry.trace["protocol_sent"]
-        ))
+        _check(
+            entry.trace,
+            "matching cancellation notification reached transport",
+            any(
+                event.get("method") == "notifications/cancelled" and event.get("request_id") == request_id
+                for event in entry.trace["protocol_sent"]
+            ),
+        )
         remaining = await _wait_probe(target, connection_ids=tuple(ids), config=config)
         entry.trace["database_observations"].append(
             {"phase": "after_cancel", "ids": remaining, "count": len(remaining)},
         )
         _check(entry.trace, "cancelled database connection was released", remaining == [])
-        await _call(entry, "db_info")
+        await _call(entry, "db_info", {"connection": target.name})
     finally:
         if request_id is None:
             request_id = entry.writer.request_ids.get(marker)
@@ -297,13 +303,20 @@ async def _verify_cancel(entry: _Entry, target: Target, config: Path) -> None:
 
 
 async def _verify_timeout(entry: _Entry, target: Target, config: Path) -> None:
-    """@author Pjh 核验真实 MCP 超时错误，并确认捕获的数据库会话已释放且入口健康。"""
     assert entry.session is not None and entry.writer is not None
     marker = "mcp_iso_" + uuid.uuid4().hex
     entry.trace["markers"].append(marker)
-    slow = asyncio.create_task(entry.session.call_tool(
-        "db_query", {"sql": _slow_sql(entry.engine, marker), "timeout_seconds": 3, "limit": 1},
-    ))
+    slow = asyncio.create_task(
+        entry.session.call_tool(
+            "db_query",
+            {
+                "connection": target.name,
+                "sql": _slow_sql(entry.engine, marker),
+                "timeout_seconds": 3,
+                "limit": 1,
+            },
+        )
+    )
     response_received = False
     try:
         ids = await _wait_probe(target, marker=marker, config=config)
@@ -318,18 +331,22 @@ async def _verify_timeout(entry: _Entry, target: Target, config: Path) -> None:
         if not isinstance(payload, dict):
             texts = [part.text for part in result.content if getattr(part, "type", "") == "text"]
             payload = json.loads(texts[0]) if texts else {}
-        entry.trace["calls"].append({"tool": "db_query", "phase": "timeout",
-                                     "isError": bool(result.isError), "result": payload})
-        _check(entry.trace, "MCP timeout responds with a structured error",
-               bool(result.isError) and payload.get("success") is False
-               and payload.get("code") == "timeout")
+        entry.trace["calls"].append({
+            "tool": "db_query", "phase": "timeout",
+            "isError": bool(result.isError), "result": payload,
+        })
+        _check(
+            entry.trace,
+            "MCP timeout responds with a structured error",
+            bool(result.isError) and payload.get("success") is False and payload.get("code") == "timeout",
+        )
         _check(entry.trace, "timeout preserves read-only outcome", payload.get("outcome") == "read_only")
         remaining = await _wait_probe(target, connection_ids=tuple(ids), config=config)
         entry.trace["database_observations"].append(
             {"phase": "after_timeout", "ids": remaining, "count": len(remaining)},
         )
         _check(entry.trace, "timed out database connection was released", remaining == [])
-        await _call(entry, "db_info")
+        await _call(entry, "db_info", {"connection": target.name})
     finally:
         if not response_received:
             request_id = entry.writer.request_ids.get(marker)
@@ -343,19 +360,27 @@ async def _verify_timeout(entry: _Entry, target: Target, config: Path) -> None:
 
 
 async def main(args: argparse.Namespace) -> int:
-    """@author Pjh
-    运行四个必要的临时 stdio 入口，关闭一类后核验其余入口，保存每轮真实证据。
-    """
     args.out.mkdir(parents=True, exist_ok=True)
     args.tmp.mkdir(parents=True, exist_ok=True)
     for name in ("TMPDIR", "TMP", "TEMP"):
         os.environ[name] = str(args.tmp)
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
-    entries = [_Entry(engine, {"engine": engine, "calls": [], "checks": [], "markers": [],
-                              "protocol_sent": [], "database_observations": [], "stdio_closed": False,
-                              "database_id_column": "SESS_SEQ" if engine == "dm" else (
-                                  "ID" if engine == "mysql" else "pid")})
-               for engine in args.engines]
+    entries = [
+        _Entry(
+            engine,
+            {
+                "engine": engine,
+                "calls": [],
+                "checks": [],
+                "markers": [],
+                "protocol_sent": [],
+                "database_observations": [],
+                "stdio_closed": False,
+                "database_id_column": "SESS_SEQ" if engine == "dm" else ("ID" if engine == "mysql" else "pid"),
+            },
+        )
+        for engine in args.engines
+    ]
     summary: dict[str, Any] = {"success": False, "checks": [], "sdk_cancellation": "explicit notification"}
     try:
         for entry in entries:
@@ -365,7 +390,7 @@ async def main(args: argparse.Namespace) -> int:
             _check(entry.trace, "entry is fixed to its engine", info.get("engine") == entry.engine)
         for entry in entries:
             targets = load_targets(args.config, entry.engine)
-            target = targets[CONNECTIONS[entry.engine]]
+            target = next(iter(targets.values()))
             await _verify_cancel(entry, target, args.config)
             print(json.dumps({"engine": entry.engine, "phase": "cancel_verified"}), flush=True)
             await _verify_timeout(entry, target, args.config)
@@ -378,8 +403,11 @@ async def main(args: argparse.Namespace) -> int:
             for entry in entries:
                 if entry is not victim:
                     info = await _call(entry, "db_info")
-                    _check(summary, f"{entry.engine} remains available after MySQL entry exits",
-                           info.get("engine") == entry.engine)
+                    _check(
+                        summary,
+                        f"{entry.engine} remains available after MySQL entry exits",
+                        info.get("engine") == entry.engine,
+                    )
         summary["success"] = True
     except Exception as error:
         summary["error"] = f"{type(error).__name__}: {error}"
@@ -398,10 +426,12 @@ async def main(args: argparse.Namespace) -> int:
                     summary["success"] = False
                     entry.trace["cleanup_error"] = f"{type(error).__name__}: {error}"
             (args.out / f"{entry.engine}-isolation.json").write_text(
-                json.dumps(entry.trace, ensure_ascii=False, indent=2, default=str), encoding="utf-8",
+                json.dumps(entry.trace, ensure_ascii=False, indent=2, default=str),
+                encoding="utf-8",
             )
         (args.out / "isolation-summary.json").write_text(
-            json.dumps(summary, ensure_ascii=False, indent=2, default=str), encoding="utf-8",
+            json.dumps(summary, ensure_ascii=False, indent=2, default=str),
+            encoding="utf-8",
         )
     print(json.dumps(summary, ensure_ascii=False), flush=True)
     return 0 if summary["success"] else 1
@@ -413,15 +443,20 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path)
     parser.add_argument("--tmp", type=Path)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--engines", nargs="+", choices=list(CONNECTIONS), default=list(CONNECTIONS))
+    parser.add_argument("--engines", nargs="+", choices=list(ENGINES), default=list(ENGINES))
     options = parser.parse_args()
     if options.dm_probe:
         request = json.load(sys.stdin)
         config = Path(request["config"]).expanduser().resolve()
-        target = load_targets(config, "dm")[CONNECTIONS["dm"]]
-        ids = _probe(target, marker=request.get("marker"),
-                     connection_ids=tuple(int(value) for value in request.get("connection_ids", ())),
-                     config=config, _in_dm_process=True)
+        targets = load_targets(config, "dm")
+        target = targets[request["target"]] if request.get("target") else next(iter(targets.values()))
+        ids = _probe(
+            target,
+            marker=request.get("marker"),
+            connection_ids=tuple(int(value) for value in request.get("connection_ids", ())),
+            config=config,
+            _in_dm_process=True,
+        )
         print(json.dumps(ids), flush=True)
         sys.exit(0)
     if options.out is None or options.tmp is None:
