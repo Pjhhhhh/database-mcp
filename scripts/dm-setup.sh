@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# @author Pjh
-# 这个一次性向导只负责确认变更并调用初始化入口；Python 用 getpass 隐藏读取 DM8 密码并写入仓库外 600 文件，不创建数据库用户。
-
 set -euo pipefail
 
 if [[ -t 1 ]] && command -v tput >/dev/null 2>&1 && [[ "$(tput colors 2>/dev/null || echo 0)" -ge 8 ]]; then
@@ -13,10 +10,6 @@ fi
 
 TOTAL_STAGES=2
 _STAGE_INDEX=0
-ENV_FILE="${ENV_FILE:-.env}"
-WRITTEN_ENV=()
-WRITTEN_SECRET=()
-SKIPPED=()
 
 _clear() {
   [[ -t 1 ]] || return 0
@@ -37,9 +30,7 @@ stage() {
     "$BOLD" "$BLUE" "$_STAGE_INDEX" "$TOTAL_STAGES" "$1" "$RESET"
 }
 
-say()  { printf '  %s\n' "$1"; }
-note() { printf '  %s%s%s\n' "$DIM" "$1" "$RESET"; }
-warn() { printf '  %s⚠ %s%s\n' "$YELLOW" "$1" "$RESET"; }
+say() { printf '  %s\n' "$1"; }
 
 pause() {
   printf '  %s%s%s ' "$DIM" "${1:-Press Enter to continue}" "$RESET"
@@ -55,8 +46,7 @@ confirm() {
 
 finish() {
   _clear
-  printf '\n%s%s  ✓ Setup complete%s\n' "$BOLD" "$GREEN" "$RESET"
-  printf '\n'
+  printf '\n%s%s  ✓ Setup complete%s\n\n' "$BOLD" "$GREEN" "$RESET"
 }
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -74,8 +64,8 @@ fi
 banner "达梦 DM8 通用 MCP 初始化"
 
 stage "确认目标和变更"
-say "目标：${DM8_HOST:-127.0.0.1}:${DM8_PORT:-25236}，用户：${DM8_USER:-SYSDBA}（可用 DM8_HOST/DM8_PORT/DM8_USER/DM8_PASSWORD_FILE/DM8_JDBC_JAR/DM8_JAVA_HOME 覆盖）。"
-say "凭据：密码隐藏输入后写入仓库外 600 文件（默认 ~/.config/blit/dm-mcp/dm8-sysdba.password），不进入命令行参数、日志或代码仓库。"
+say "目标：${DM8_HOST:-127.0.0.1}:${DM8_PORT:-5236}，用户：${DM8_USER:-SYSDBA}（可用 DM8_HOST/DM8_PORT/DM8_USER/DM8_PASSWORD_FILE/DM8_JDBC_JAR/DM8_JAVA_HOME 覆盖）。"
+say "凭据：密码隐藏输入后写入仓库外 600 文件（默认 ~/.config/database-mcp/dm.password），不进入命令行参数、日志或代码仓库。"
 say "工具：信息查询、模式/表/字段浏览、只读查询、事务写执行；写操作由客户端工具审批把关。"
 confirm "确认写入密码文件并执行临时表 CRUD 冒烟？" || exit 0
 
