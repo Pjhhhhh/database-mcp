@@ -252,7 +252,7 @@ class _DbApiSession:
                 params, limit,
             )["rows"]
             result["indexes"] = _group_named(
-                idx_rows, flag_key="unique", flag_fn=lambda v: int(v) == 0,
+                idx_rows, flag_key="unique", flag_fn=lambda v: v is not None and int(v) == 0,
             )
             return
 

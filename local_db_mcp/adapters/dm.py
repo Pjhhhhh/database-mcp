@@ -239,6 +239,8 @@ class DmSession:
                     "SF_GET_SCHEMA_NAME_BY_ID(CURRENT_SCHID) AS SCHEMA_NAME FROM SYS.V$DATABASE",
                     (), limit,
                 )
+            except DbError:
+                raise
             except Exception:
                 return self.query(
                     "SELECT NULL AS DATABASE_NAME, USER AS USER_NAME, "
