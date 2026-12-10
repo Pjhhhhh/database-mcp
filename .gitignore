@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.codex/
+*.jar
+*.password
+*.pending
+.DS_Store
+dist/
+build/
