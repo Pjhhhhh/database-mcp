@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "connections": {
+    "dm8-local": {
+      "engine": "dm",
+      "host": "127.0.0.1",
+      "port": 25236,
+      "user": "SYSDBA",
+      "password_file": "~/.config/blit/dm-mcp/dm8-sysdba.password",
+      "connect_timeout": 5,
+      "statement_timeout": 30,
+      "options": {
+        "java_home": "/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home",
+        "jdbc_jar": "~/.config/blit/database-mcp/drivers/DmJdbcDriver8.jar"
+      }
+    },
+    "mysql-local": {
+      "engine": "mysql",
+      "host": "127.0.0.1",
+      "port": 23306,
+      "user": "db_user",
+      "password_file": "~/.config/blit/database-mcp/mysql.password",
+      "connect_timeout": 5,
+      "statement_timeout": 30,
+      "options": {
+        "charset": "utf8mb4"
+      }
+    },
+    "opengauss-local": {
+      "engine": "opengauss",
+      "host": "127.0.0.1",
+      "port": 25432,
+      "user": "db_user",
+      "database": "postgres",
+      "password_file": "~/.config/blit/database-mcp/opengauss.password",
+      "connect_timeout": 5,
+      "statement_timeout": 30
+    },
+    "postgresql-local": {
+      "engine": "postgresql",
+      "host": "127.0.0.1",
+      "port": 5432,
+      "user": "db_user",
+      "database": "app_db",
+      "password_file": "~/.config/blit/database-mcp/postgresql.password",
+      "connect_timeout": 5,
+      "statement_timeout": 30
+    }
+  }
+}
