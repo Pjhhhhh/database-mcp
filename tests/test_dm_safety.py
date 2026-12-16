@@ -220,6 +220,80 @@ class DmAdapterAndInitTest(unittest.TestCase):
             res["indexes"],
         )
 
+    def test_dm_metadata_and_atomic_fall_back_when_sysobjects_denied(self) -> None:
+        session = dm_adapter.DmSession(MagicMock(), timeout=5)
+        denied = RuntimeError("没有[SYS.SYSOBJECTS]对象的查询权限")
+
+        with patch.object(
+            session,
+            "query",
+            side_effect=[
+                denied,
+                {"columns": ["SCHEMA_NAME", "OWNER"], "rows": [["INFRA", "INFRA"]], "row_count": 1, "truncated": False},
+            ],
+        ) as mock_query:
+            res = session.metadata("schemas", schema="INFRA")
+        self.assertEqual([["INFRA", "INFRA"]], res["rows"])
+        self.assertIn("SYS.ALL_USERS", mock_query.call_args_list[1][0][0])
+
+        with patch.object(
+            session,
+            "query",
+            side_effect=[
+                denied,
+                {
+                    "columns": ["SCHEMA_NAME", "OWNER", "TABLE_NAME", "TABLE_TYPE"],
+                    "rows": [["INFRA", "INFRA", "T1", "TABLE"]],
+                    "row_count": 1,
+                    "truncated": False,
+                },
+            ],
+        ) as mock_query:
+            res = session.metadata("tables", schema="INFRA", table="T1")
+        self.assertEqual([["INFRA", "INFRA", "T1", "TABLE"]], res["rows"])
+        self.assertIn("SYS.ALL_OBJECTS", mock_query.call_args_list[1][0][0])
+
+        cols_res = {
+            "columns": ["SCHEMA_NAME", "OWNER", "TABLE_NAME", "COLUMN_ID", "COLUMN_NAME",
+                        "DATA_TYPE", "DATA_LENGTH", "DATA_PRECISION", "DATA_SCALE",
+                        "NULLABLE", "DATA_DEFAULT", "COLUMN_COMMENT"],
+            "rows": [["INFRA", "INFRA", "T1", 1, "ID", "INT", 4, None, None, "N", None, None]],
+            "row_count": 1,
+            "truncated": False,
+        }
+        empty = {"columns": [], "rows": [], "row_count": 0, "truncated": False}
+        with patch.object(
+            session,
+            "query",
+            side_effect=[denied, cols_res, empty, empty, empty],
+        ) as mock_query:
+            res = session.metadata("columns", schema="INFRA", table="T1")
+        self.assertEqual("INFRA", res["rows"][0][1])
+        self.assertNotIn("SYS.SYSOBJECTS", mock_query.call_args_list[1][0][0])
+
+        with patch.object(
+            session,
+            "query",
+            side_effect=[
+                denied,
+                {"columns": [], "rows": [["N", "NO", "NO", "VALID", "MAIN"]], "row_count": 1, "truncated": False},
+                {"columns": [], "rows": [[0]], "row_count": 1, "truncated": False},
+            ],
+        ):
+            session.ensure_atomic((TableRef("T1", "INFRA"),))
+
+        with patch.object(
+            session,
+            "query",
+            side_effect=[
+                denied,
+                {"columns": [], "rows": [["Y", "NO", "NO", "VALID", "MAIN"]], "row_count": 1, "truncated": False},
+            ],
+        ):
+            with self.assertRaises(DbError) as ctx:
+                session.ensure_atomic((TableRef("TMP_T", "INFRA"),))
+        self.assertEqual("atomic_unsupported", ctx.exception.code)
+
 
 if __name__ == "__main__":
     unittest.main()

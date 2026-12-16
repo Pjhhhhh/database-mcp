@@ -61,7 +61,7 @@ uv sync
 
 | 工具 | 用途与返回值 |
 | --- | --- |
-| `db_info` | 数据库版本、当前身份与命名空间；达梦普通账号无 `SYS.V$DATABASE` 权限时自动降级查询 `DUAL` |
+| `db_info` | 数据库版本、当前身份与命名空间；达梦普通账号无 `SYS.V$DATABASE` 或 `SYS.SYSOBJECTS` 权限时自动降级查询 `DUAL` 与 `SYS.ALL_*` 视图 |
 | `db_list_schemas` | 列出命名空间；MySQL 返回 database，其余引擎返回 schema 与 owner |
 | `db_list_tables` | 按原名列出指定命名空间的表与视图 |
 | `db_describe_table` | 返回列定义与列注释，附带 `table_comment`、`constraints`（主键/唯一/外键/检查）与 `indexes`（索引名/是否唯一/列名） |

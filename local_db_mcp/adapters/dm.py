@@ -184,6 +184,21 @@ class DmSession:
         if database != current:
             raise DbError(f"DM 当前连接的数据库为 {current}，无法切换到 {database}", code="database_mismatch")
 
+    def _query_with_fallback(
+        self,
+        primary_sql: str,
+        primary_params: tuple[Scalar, ...],
+        fallback_sql: str,
+        fallback_params: tuple[Scalar, ...],
+        limit: int,
+    ) -> tuple[Result, bool]:
+        try:
+            return self.query(primary_sql, primary_params, limit), False
+        except DbError:
+            raise
+        except Exception:
+            return self.query(fallback_sql, fallback_params, limit), True
+
     def metadata(
         self,
         kind: str,
@@ -199,20 +214,15 @@ class DmSession:
         if table is not None:
             _name(table, "table")
         if kind == "info":
-            try:
-                result = self.query(
-                    "SELECT NAME AS DATABASE_NAME, USER AS USER_NAME, "
-                    "SF_GET_SCHEMA_NAME_BY_ID(CURRENT_SCHID) AS SCHEMA_NAME FROM SYS.V$DATABASE",
-                    (), limit,
-                )
-            except DbError:
-                raise
-            except Exception:
-                result = self.query(
-                    "SELECT NULL AS DATABASE_NAME, USER AS USER_NAME, "
-                    "SF_GET_SCHEMA_NAME_BY_ID(CURRENT_SCHID) AS SCHEMA_NAME FROM DUAL",
-                    (), limit,
-                )
+            result, _ = self._query_with_fallback(
+                "SELECT NAME AS DATABASE_NAME, USER AS USER_NAME, "
+                "SF_GET_SCHEMA_NAME_BY_ID(CURRENT_SCHID) AS SCHEMA_NAME FROM SYS.V$DATABASE",
+                (),
+                "SELECT NULL AS DATABASE_NAME, USER AS USER_NAME, "
+                "SF_GET_SCHEMA_NAME_BY_ID(CURRENT_SCHID) AS SCHEMA_NAME FROM DUAL",
+                (),
+                limit,
+            )
             result["namespace_kind"] = "schema"
             return result
         if kind == "schemas":
@@ -221,10 +231,18 @@ class DmSession:
                 "JOIN SYS.SYSOBJECTS U ON U.ID = S.PID "
                 "WHERE S.TYPE$ = 'SCH' AND U.TYPE$ = 'UR' AND U.SUBTYPE$ = 'USER'"
             )
+            fallback = "SELECT USERNAME AS SCHEMA_NAME, USERNAME AS OWNER FROM SYS.ALL_USERS"
             params = () if schema is None else (schema,)
             if schema is not None:
                 sql += " AND S.NAME = ?"
-            result = self.query(sql + " ORDER BY S.NAME", params, limit)
+                fallback += " WHERE USERNAME = ?"
+            result, _ = self._query_with_fallback(
+                sql + " ORDER BY S.NAME",
+                params,
+                fallback + " ORDER BY USERNAME",
+                params,
+                limit,
+            )
             result["namespace_kind"] = "schema"
             return result
         if kind not in ("tables", "columns"):
@@ -242,15 +260,27 @@ class DmSession:
                 "WHERE S.TYPE$ = 'SCH' AND O.TYPE$ = 'SCHOBJ' "
                 "AND O.SUBTYPE$ IN ('UTAB', 'STAB', 'VIEW') AND S.NAME = ?"
             )
+            fallback = (
+                "SELECT OWNER AS SCHEMA_NAME, OWNER AS OWNER, OBJECT_NAME AS TABLE_NAME, "
+                "OBJECT_TYPE AS TABLE_TYPE FROM SYS.ALL_OBJECTS "
+                "WHERE OBJECT_TYPE IN ('TABLE', 'VIEW') AND OWNER = ?"
+            )
             params = (schema,) if table is None else (schema, table)
             if table is not None:
                 sql += " AND O.NAME = ?"
-            result = self.query(sql + " ORDER BY O.NAME", params, limit)
+                fallback += " AND OBJECT_NAME = ?"
+            result, _ = self._query_with_fallback(
+                sql + " ORDER BY O.NAME",
+                params,
+                fallback + " ORDER BY OBJECT_NAME",
+                params,
+                limit,
+            )
             result["namespace_kind"] = "schema"
             return result
         if not table:
             raise DbError("字段浏览需要表名", code="table_required")
-        result = self.query(
+        result, _ = self._query_with_fallback(
             "SELECT C.OWNER AS SCHEMA_NAME, U.NAME AS OWNER, C.TABLE_NAME, C.COLUMN_ID, "
             "C.COLUMN_NAME, C.DATA_TYPE, C.DATA_LENGTH, C.DATA_PRECISION, C.DATA_SCALE, "
             "C.NULLABLE, C.DATA_DEFAULT, CC.COMMENTS AS COLUMN_COMMENT FROM SYS.ALL_TAB_COLUMNS C "
@@ -259,7 +289,15 @@ class DmSession:
             "LEFT JOIN SYS.ALL_COL_COMMENTS CC ON CC.SCHEMA_NAME = C.OWNER "
             "AND CC.TABLE_NAME = C.TABLE_NAME AND CC.COLUMN_NAME = C.COLUMN_NAME "
             "WHERE C.OWNER = ? AND C.TABLE_NAME = ? ORDER BY C.COLUMN_ID",
-            (schema, table), limit,
+            (schema, table),
+            "SELECT C.OWNER AS SCHEMA_NAME, C.OWNER AS OWNER, C.TABLE_NAME, C.COLUMN_ID, "
+            "C.COLUMN_NAME, C.DATA_TYPE, C.DATA_LENGTH, C.DATA_PRECISION, C.DATA_SCALE, "
+            "C.NULLABLE, C.DATA_DEFAULT, CC.COMMENTS AS COLUMN_COMMENT FROM SYS.ALL_TAB_COLUMNS C "
+            "LEFT JOIN SYS.ALL_COL_COMMENTS CC ON CC.SCHEMA_NAME = C.OWNER "
+            "AND CC.TABLE_NAME = C.TABLE_NAME AND CC.COLUMN_NAME = C.COLUMN_NAME "
+            "WHERE C.OWNER = ? AND C.TABLE_NAME = ? ORDER BY C.COLUMN_ID",
+            (schema, table),
+            limit,
         )
         tab_comments = self.query(
             "SELECT COMMENTS FROM SYS.ALL_TAB_COMMENTS WHERE OWNER = ? AND TABLE_NAME = ?",
@@ -312,15 +350,26 @@ class DmSession:
                     )["rows"][0][0]
                 schema = current_schema
             _name(schema, "schema")
-            result = self.query(
+            result, used_fallback = self._query_with_fallback(
                 "SELECT O.SUBTYPE$, (O.INFO3 & 255) AS TABLE_KIND, O.VALID "
                 "FROM SYS.SYSOBJECTS O JOIN SYS.SYSOBJECTS S ON S.ID = O.SCHID "
                 "WHERE S.TYPE$ = 'SCH' AND S.NAME = ? AND O.NAME = ? "
                 "AND O.TYPE$ = 'SCHOBJ'",
-                (schema, table.name), 2,
+                (schema, table.name),
+                "SELECT TEMPORARY, PARTITIONED, READ_ONLY, STATUS, TABLESPACE_NAME "
+                "FROM SYS.ALL_TABLES WHERE OWNER = ? AND TABLE_NAME = ?",
+                (schema, table.name),
+                2,
             )
             rows = result["rows"]
-            if len(rows) != 1 or rows[0] != ["UTAB", 0, "Y"]:
+            valid_table = (
+                len(rows) == 1
+                and rows[0][:4] == ["N", "NO", "NO", "VALID"]
+                and rows[0][4] is not None
+                if used_fallback
+                else len(rows) == 1 and rows[0] == ["UTAB", 0, "Y"]
+            )
+            if not valid_table:
                 raise DbError(f"DM 原子批次仅支持普通本地表：{schema}.{table.name}", code="atomic_unsupported")
             triggers = self.query(
                 "SELECT COUNT(*) FROM SYS.ALL_TRIGGERS WHERE TABLE_OWNER = ? AND TABLE_NAME = ?",
